@@ -65,6 +65,30 @@ export function initDb(path = 'litti.db'): Database.Database {
   if (!cols.includes('challenge')) db.exec('ALTER TABLE pending_actions ADD COLUMN challenge TEXT');
   if (!cols.includes('source')) db.exec('ALTER TABLE pending_actions ADD COLUMN source TEXT');
   if (!cols.includes('gate_key')) db.exec('ALTER TABLE pending_actions ADD COLUMN gate_key TEXT');
+  // Every gate call looks actions up by diff hash; reading it out of the stored JSON meant
+  // parsing every row (diff included) on each agent command. Older rows are backfilled once.
+  if (!cols.includes('diff_hash')) {
+    db.exec('ALTER TABLE pending_actions ADD COLUMN diff_hash TEXT');
+    db.exec("UPDATE pending_actions SET diff_hash = json_extract(action_card, '$.diffHash')");
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS pending_by_diff ON pending_actions (diff_hash, source, created_at);
+    CREATE INDEX IF NOT EXISTS pending_by_gate_key ON pending_actions (gate_key);
+    CREATE INDEX IF NOT EXISTS pending_by_status ON pending_actions (status, created_at);
+    CREATE INDEX IF NOT EXISTS receipts_by_seq ON receipts (seq);
+  `);
+  // Who signed which receipt, so a reviewer's recent history is an index lookup rather than a
+  // read through every receipt (and its diff). Filled from existing receipts the first time.
+  const hasApproverIndex = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'receipt_approvers'").get();
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS receipt_approvers (receipt_id TEXT NOT NULL, approver TEXT NOT NULL, seq INTEGER);
+    CREATE INDEX IF NOT EXISTS receipt_approvers_by_name ON receipt_approvers (approver, seq);
+  `);
+  if (!hasApproverIndex) {
+    db.exec(`INSERT INTO receipt_approvers (receipt_id, approver, seq)
+      SELECT r.id, json_extract(a.value, '$.approver'), r.seq FROM receipts r, json_each(r.approvals) a
+      WHERE json_extract(a.value, '$.approver') IS NOT NULL`);
+  }
   const rcols = (db.prepare('PRAGMA table_info(receipts)').all() as { name: string }[]).map(c => c.name);
   if (!rcols.includes('format')) db.exec('ALTER TABLE receipts ADD COLUMN format INTEGER');
   return db;
@@ -76,9 +100,13 @@ export function getDb(): Database.Database {
   return db;
 }
 
-/** Insert a receipt at the end of the chain. */
+/** Insert a receipt at the end of the chain, with its signers, in one transaction. */
 export function insertReceipt(r: Receipt): void {
-  const seq = (getDb().prepare('SELECT COUNT(*) AS n FROM receipts').get() as { n: number }).n;
+  getDb().transaction(() => insertReceiptRows(r))();
+}
+
+function insertReceiptRows(r: Receipt): void {
+  const seq =(getDb().prepare('SELECT COUNT(*) AS n FROM receipts').get() as { n: number }).n;
   getDb().prepare(
     `INSERT INTO receipts (id, previous_hash, action_card, tier, approvals, outcome, attention_score, chain_hash, created_at, seq, format)
      VALUES (@id, @previousHash, @actionCard, @tier, @approvals, @outcome, @attentionScore, @chainHash, @timestamp, @seq, @format)`
@@ -95,12 +123,25 @@ export function insertReceipt(r: Receipt): void {
     seq,
     format: r.format ?? null,
   });
+  const signer = getDb().prepare('INSERT INTO receipt_approvers (receipt_id, approver, seq) VALUES (?, ?, ?)');
+  for (const a of r.approvals) if (a.approver) signer.run(r.id, a.approver, seq);
 }
 
 /** Return all receipts in chain order (oldest first). */
 export function allReceipts(): Receipt[] {
   const rows = getDb().prepare('SELECT * FROM receipts ORDER BY seq ASC').all() as any[];
   return rows.map(rowToReceipt);
+}
+
+/**
+ * The last `limit` receipts this approver signed, oldest first: what the serial rubber-stamp
+ * check needs, without loading every receipt (and its diff) on each review.
+ */
+export function recentReceiptsByApprover(approver: string, limit = 2): Receipt[] {
+  const rows = getDb().prepare(
+    'SELECT r.* FROM receipt_approvers a JOIN receipts r ON r.id = a.receipt_id WHERE a.approver = ? ORDER BY a.seq DESC LIMIT ?',
+  ).all(approver, limit) as any[];
+  return rows.map(rowToReceipt).reverse();
 }
 
 /** The most recently appended receipt, or null for an empty chain. */
@@ -137,10 +178,11 @@ export function corruptReceipt(id: string, badHash: string): void {
 /** Persist a pending action awaiting approval. */
 export function insertPending(p: PendingAction): void {
   getDb().prepare(
-    `INSERT INTO pending_actions (id, action_card, tier, required_approvers, current_approvals, quiz_question, quiz_options, quiz_answer, challenge, status, created_at, source)
-     VALUES (@id, @actionCard, @tier, @requiredApprovers, @currentApprovals, @quizQuestion, @quizOptions, @quizAnswer, @challenge, @status, @createdAt, @source)`
+    `INSERT INTO pending_actions (id, action_card, tier, required_approvers, current_approvals, quiz_question, quiz_options, quiz_answer, challenge, status, created_at, source, diff_hash)
+     VALUES (@id, @actionCard, @tier, @requiredApprovers, @currentApprovals, @quizQuestion, @quizOptions, @quizAnswer, @challenge, @status, @createdAt, @source, @diffHash)`
   ).run({
     id: p.id,
+    diffHash: p.actionCard.diffHash,
     actionCard: JSON.stringify(p.actionCard),
     tier: p.tier,
     requiredApprovers: p.requiredApprovers,
@@ -221,7 +263,7 @@ export function listPending(): PendingAction[] {
 export function latestByDiffHash(diffHash: string, source: ActionSource, withinMs = 24 * 3600 * 1000): PendingAction | null {
   const since = new Date(Date.now() - withinMs).toISOString();
   const row = getDb().prepare(
-    "SELECT id FROM pending_actions WHERE json_extract(action_card, '$.diffHash') = ? AND source = ? AND created_at >= ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+    'SELECT id FROM pending_actions WHERE diff_hash = ? AND source = ? AND created_at >= ? ORDER BY created_at DESC, rowid DESC LIMIT 1',
   ).get(diffHash, source, since) as { id: string } | undefined;
   return row ? getPending(row.id) : null;
 }

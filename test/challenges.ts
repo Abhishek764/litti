@@ -10,6 +10,7 @@ import { buildActionCard } from '../src/agents/builder.js';
 import { buildChallenge, chooseChallenge, checkAnswer, allowedKinds, sampleAnswer, diffLineKinds, CHALLENGE_KINDS } from '../src/agents/challenges.js';
 import { buildServer, registerPending, setNotifier } from '../src/approval/server.js';
 import { renderApprovalPage } from '../src/approval/page.js';
+import { generateQuiz } from '../src/agents/gatekeeper.js';
 import { issueViewStamp } from '../src/approval/identity.js';
 import type { ActionCard, ChallengeKind, PendingAction } from '../src/types.js';
 
@@ -246,6 +247,32 @@ await step('server: each kind can be passed end to end, and a wrong answer is bl
   }
   delete process.env.LITTI_CHALLENGES;
   await app.close();
+});
+
+await step('quiz generation stays linear: 20k removed CSS properties take well under a second', () => {
+  // Each removed "prop: value;" line used to compile a regex and rescan the whole diff for its
+  // added counterpart: quadratic, and it runs on the server's only thread (296 KB stalled it 16 s).
+  const name = (i: number) => { let s = ''; for (i += 26 * 26; i > 0; i = Math.floor(i / 26)) s = String.fromCharCode(97 + (i % 26)) + s; return s; };
+  const lines = Array.from({ length: 20000 }, (_, i) => `-${name(i)}: v;`);
+  const big = card(`--- a/src/site.css\n+++ b/src/site.css\n@@ -1 +1 @@\n${lines.join('\n')}\n-color: red;\n+color: blue;`, 'Drop old styles', ['src/site.css']);
+  const t = performance.now();
+  const quiz = generateQuiz(big);
+  const ms = performance.now() - t;
+  assert.equal(quiz.question, 'What does "color" change to?');
+  assert.ok(quiz.options.includes('blue'));
+  assert.ok(ms < 1500, `generateQuiz took ${ms.toFixed(0)} ms`);
+  // Every challenge kind runs on the same diff, and on 20k added symbols (one big fact category).
+  const symbols = card(`--- a/src/gen.ts\n+++ b/src/gen.ts\n@@ -0,0 +1 @@\n${Array.from({ length: 20000 }, (_, i) => `+const ${name(i)} = ${i};`).join('\n')}`, 'Generated', ['src/gen.ts']);
+  for (const c of [big, symbols]) {
+    for (const kind of CHALLENGE_KINDS) {
+      const t1 = performance.now();
+      buildChallenge(kind, c);
+      const k = performance.now() - t1;
+      assert.ok(k < 1500, `${kind} on ${c.description} took ${k.toFixed(0)} ms`);
+    }
+  }
+  const spot = buildChallenge('type-in', card(`--- a/src/site.css\n+++ b/src/site.css\n@@ -1 +1 @@\n${lines.slice(0, 50).join('\n')}\n-color: red;\n+color: blue;`, 'Small', ['src/site.css']))!;
+  assert.ok(spot.answer.split('|').includes('blue'), 'type-in still asks for the new property value');
 });
 
 console.log(`\nchallenges: ${passed} passed`);

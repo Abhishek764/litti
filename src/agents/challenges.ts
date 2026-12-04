@@ -87,10 +87,10 @@ interface Fact { category: string; value: string; lines: number[]; spot: string;
 /** Extract facts by category. Each category lists every line and value that answers it. */
 function facts(diff: string): Fact[] {
   const ch = changedLines(diff);
-  const byCat = new Map<string, Fact>();
+  const byCat = new Map<string, Fact & { seen: Set<number> }>();
   const add = (category: string, value: string, line: number, spot: string, type: string) => {
-    const f = byCat.get(category) ?? { category, value, lines: [], spot, type };
-    if (!f.lines.includes(line)) f.lines.push(line);
+    const f = byCat.get(category) ?? { category, value, lines: [], spot, type, seen: new Set<number>() };
+    if (!f.seen.has(line)) { f.seen.add(line); f.lines.push(line); }
     byCat.set(category, f);
   };
   const values = new Map<string, Set<string>>();
@@ -112,10 +112,16 @@ function facts(diff: string): Fact[] {
   }
 
   // Property whose value changes: "-  prop: old;" then "+  prop: new;". The + line is the answer.
+  // First added line per property name, found in one pass (not one scan per removed line).
+  const firstPlus = new Map<string, Changed>();
+  for (const c of ch) {
+    const p = c.sign === '+' ? c.text.match(/^\s*([a-z-]+)\s*:/) : null;
+    if (p && !firstPlus.has(p[1])) firstPlus.set(p[1], c);
+  }
   for (const del of ch.filter(c => c.sign === '-')) {
     const m = del.text.match(/^\s*([a-z-]+)\s*:\s*([^;]+);/);
     if (!m) continue;
-    const plus = ch.find(c => c.sign === '+' && new RegExp(`^\\s*${m[1]}\\s*:`).test(c.text));
+    const plus = firstPlus.get(m[1]);
     const next = plus?.text.match(/:\s*([^;]+);/)?.[1].replace(/\s+/g, ' ').trim();
     if (plus && next && next !== m[2].replace(/\s+/g, ' ').trim()) {
       add(`prop:${m[1]}`, next, plus.n, `Click the line that sets the new value of "${m[1]}".`, `Type the new value of "${m[1]}".`);
@@ -123,7 +129,7 @@ function facts(diff: string): Fact[] {
     }
   }
   // Each category accepts every value it found (e.g. two dropped tables → either name).
-  return [...byCat.values()].map(f => ({ ...f, value: [...(values.get(f.category) ?? [f.value])].join('|') }));
+  return [...byCat.values()].map(({ seen: _seen, ...f }) => ({ ...f, value: [...(values.get(f.category) ?? [f.value])].join('|') }));
 }
 
 const STOP = new Set(('const let var function return true false null undefined this that from import export default class with then else when where '

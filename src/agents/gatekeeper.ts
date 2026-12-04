@@ -61,11 +61,13 @@ export function generateQuiz(card: ActionCard): Quiz {
   if (rmrf) return makeQuiz('Which path is deleted with rm -rf?', rmrf[1], PATHS, allMatches(context, /(\/[\w./-]+\/)/g));
 
   // CSS / config property whose value changes: "-  prop: old;" then "+  prop: new;".
-  const removed = [...diff.matchAll(/^-\s*([a-z-]+)\s*:\s*([^;]+);/gm)];
-  for (const m of removed) {
-    const added = diff.match(new RegExp(`^\\+\\s*${m[1]}\\s*:\\s*([^;]+);`, 'm'));
-    if (added && added[1].trim() !== m[2].trim()) {
-      const next = added[1].trim();
+  // One pass over the added lines (first value per property), not one regex scan per removed line.
+  const addedValue = new Map<string, string>();
+  for (const a of diff.matchAll(/^\+\s*([a-z-]+)\s*:\s*([^;]+);/gm)) if (!addedValue.has(a[1])) addedValue.set(a[1], a[2]);
+  for (const m of diff.matchAll(/^-\s*([a-z-]+)\s*:\s*([^;]+);/gm)) {
+    const added = addedValue.get(m[1]);
+    if (added !== undefined && added.trim() !== m[2].trim()) {
+      const next = added.trim();
       const num = next.match(/^(\d+(?:\.\d+)?)([a-z%]*)$/);
       const pool = num
         ? [m[2].trim(), ...[2, 4, 12, 16, 24, 0].map(n => `${n}${num[2]}`)]

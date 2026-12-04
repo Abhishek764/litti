@@ -23,6 +23,7 @@ import { verifyChain } from '../chain/verify.js';
 import {
   insertPending, getPending, updatePending, allReceipts, corruptReceipt, demoMode, consumeOnce, supersedeOlderGateActions,
   getSetting, setSetting, setApprovalToken, getApprovalToken, listPending, latestByDiffHash, isShipped, markShipped,
+  recentReceiptsByApprover,
 } from '../chain/db.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -385,7 +386,7 @@ export function buildServer(opts: { logger?: boolean } = {}): FastifyInstance {
     }
 
     // Rubber-stamp detection first — the serious signal.
-    const rs = detectRubberStamp(sub, card, quizCorrect, allReceipts());
+    const rs = detectRubberStamp(sub, card, quizCorrect, recentReceiptsByApprover(sub.approver));
     if (rs.flagged) {
       const score = attentionScore(card, quizCorrect, sub.scrolledToBottom, sub.timeSpentMs);
       appendReceipt({ actionCard: card, tier: pending.tier, approvals: [sub], outcome: 'rubber-stamped', attentionScore: score });

@@ -7,7 +7,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 process.env.SECRET_KEY = 'db-test-secret-'.repeat(4);
 process.env.LITTI_ALLOW_SELF_ASSERTED = 'true';
-import { initDb, closeDb, getDb, insertPending, insertReceipt, latestByDiffHash } from '../src/chain/db.js';
+import { initDb, closeDb, getDb, insertPending, insertReceipt, latestByDiffHash, recentReceiptsByApprover } from '../src/chain/db.js';
 import { appendReceipt, computeChainHash } from '../src/chain/receipt.js';
 import { verifyChain } from '../src/chain/verify.js';
 import { buildActionCard } from '../src/agents/builder.js';
@@ -84,11 +84,11 @@ try {
     return { ms: performance.now() - t, body: r.json() as { ok: boolean; message: string } };
   };
 
-  await step('submitting a review stays fast with 10k receipts of 2 KB diffs (under 150 ms)', async () => {
+  await step('submitting a review stays fast with 10k receipts of 2 KB diffs (under 100 ms)', async () => {
     const times: number[] = [];
     for (let i = 0; i < 3; i++) times.push((await wrong(`fast${i}`)).ms);
     const avg = times.reduce((a, b) => a + b, 0) / times.length;
-    assert.ok(avg < 150, `average submit ${avg.toFixed(0)} ms`);
+    assert.ok(avg < 100, `average submit ${avg.toFixed(0)} ms`);
   });
 
   await step('a third wrong answer in a row by the same reviewer is called out as serial', async () => {
@@ -111,9 +111,17 @@ try {
       status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL, source TEXT)`);
     const r = row('+from an older version', 'gate', new Date().toISOString());
     old.prepare("INSERT INTO pending_actions VALUES (?, ?, 1, 1, '[]', 'q', '[]', 'a', 'pending', ?, 'gate')").run(r.id, JSON.stringify(r.actionCard), r.createdAt);
+    // Two receipts by olga from before the reviewer index existed.
+    old.exec(`CREATE TABLE receipts (id TEXT PRIMARY KEY, previous_hash TEXT NOT NULL, action_card TEXT NOT NULL, tier INTEGER NOT NULL, approvals TEXT NOT NULL,
+      outcome TEXT NOT NULL, attention_score REAL NOT NULL, chain_hash TEXT NOT NULL, created_at TEXT NOT NULL, seq INTEGER)`);
+    for (let i = 0; i < 2; i++) {
+      old.prepare("INSERT INTO receipts VALUES (?, ?, ?, 1, ?, 'rubber-stamped', 10, 'h', ?, ?)")
+        .run(`old-${i}`, 'p', JSON.stringify(r.actionCard), JSON.stringify([{ approver: 'olga', timeSpentMs: 1 }]), r.createdAt, i);
+    }
     old.close();
     initDb(file);
     assert.equal(latestByDiffHash(r.actionCard.diffHash, 'gate')?.id, r.id);
+    assert.deepEqual(recentReceiptsByApprover('olga').map(x => x.id), ['old-0', 'old-1'], 'older receipts still count toward a streak');
     closeDb();
   });
 

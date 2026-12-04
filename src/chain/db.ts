@@ -77,6 +77,18 @@ export function initDb(path = 'litti.db'): Database.Database {
     CREATE INDEX IF NOT EXISTS pending_by_status ON pending_actions (status, created_at);
     CREATE INDEX IF NOT EXISTS receipts_by_seq ON receipts (seq);
   `);
+  // Who signed which receipt, so a reviewer's recent history is an index lookup rather than a
+  // read through every receipt (and its diff). Filled from existing receipts the first time.
+  const hasApproverIndex = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'receipt_approvers'").get();
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS receipt_approvers (receipt_id TEXT NOT NULL, approver TEXT NOT NULL, seq INTEGER);
+    CREATE INDEX IF NOT EXISTS receipt_approvers_by_name ON receipt_approvers (approver, seq);
+  `);
+  if (!hasApproverIndex) {
+    db.exec(`INSERT INTO receipt_approvers (receipt_id, approver, seq)
+      SELECT r.id, json_extract(a.value, '$.approver'), r.seq FROM receipts r, json_each(r.approvals) a
+      WHERE json_extract(a.value, '$.approver') IS NOT NULL`);
+  }
   const rcols = (db.prepare('PRAGMA table_info(receipts)').all() as { name: string }[]).map(c => c.name);
   if (!rcols.includes('format')) db.exec('ALTER TABLE receipts ADD COLUMN format INTEGER');
   return db;
@@ -88,9 +100,13 @@ export function getDb(): Database.Database {
   return db;
 }
 
-/** Insert a receipt at the end of the chain. */
+/** Insert a receipt at the end of the chain, with its signers, in one transaction. */
 export function insertReceipt(r: Receipt): void {
-  const seq = (getDb().prepare('SELECT COUNT(*) AS n FROM receipts').get() as { n: number }).n;
+  getDb().transaction(() => insertReceiptRows(r))();
+}
+
+function insertReceiptRows(r: Receipt): void {
+  const seq =(getDb().prepare('SELECT COUNT(*) AS n FROM receipts').get() as { n: number }).n;
   getDb().prepare(
     `INSERT INTO receipts (id, previous_hash, action_card, tier, approvals, outcome, attention_score, chain_hash, created_at, seq, format)
      VALUES (@id, @previousHash, @actionCard, @tier, @approvals, @outcome, @attentionScore, @chainHash, @timestamp, @seq, @format)`
@@ -107,6 +123,8 @@ export function insertReceipt(r: Receipt): void {
     seq,
     format: r.format ?? null,
   });
+  const signer = getDb().prepare('INSERT INTO receipt_approvers (receipt_id, approver, seq) VALUES (?, ?, ?)');
+  for (const a of r.approvals) if (a.approver) signer.run(r.id, a.approver, seq);
 }
 
 /** Return all receipts in chain order (oldest first). */
@@ -121,7 +139,7 @@ export function allReceipts(): Receipt[] {
  */
 export function recentReceiptsByApprover(approver: string, limit = 2): Receipt[] {
   const rows = getDb().prepare(
-    "SELECT * FROM receipts r WHERE EXISTS (SELECT 1 FROM json_each(r.approvals) WHERE json_extract(value, '$.approver') = ?) ORDER BY seq DESC LIMIT ?",
+    'SELECT r.* FROM receipt_approvers a JOIN receipts r ON r.id = a.receipt_id WHERE a.approver = ? ORDER BY a.seq DESC LIMIT ?',
   ).all(approver, limit) as any[];
   return rows.map(rowToReceipt).reverse();
 }
